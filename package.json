@@ -1,0 +1,17 @@
+{
+  "name": "soltreasury-desk",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "SOLTREASURY — Solana corporate float and break-even risk desk, built with CoinGecko data and Solana Mainnet RPC.",
+  "license": "MIT",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "build:worker": "node scripts/build-worker.mjs",
+    "capture": "node scripts/capture-fixtures.mjs",
+    "test": "node scripts/build-worker.mjs && node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
