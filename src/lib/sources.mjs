@@ -134,13 +134,39 @@ export async function liveAnalytics(env = {}, ctx = {}) {
         ]);
         const h = hRes.status === 'fulfilled' ? hRes.value : { result: { absoluteSlot: SNAPSHOT.solana.slot, blockHeight: SNAPSHOT.solana.block_height, epoch: SNAPSHOT.solana.epoch, slotIndex: SNAPSHOT.solana.slot_index, slotsInEpoch: SNAPSHOT.solana.slots_in_epoch } };
         const g = gRes.status === 'fulfilled' ? gRes.value : { result: { epoch: SNAPSHOT.solana.epoch, total: SNAPSHOT.solana.inflation_rate } };
-        if (fRes.status !== 'fulfilled') {
-          const attempted = supplyRpcUrls.join(', ');
-          const reason = String(fRes.reason?.message ?? fRes.reason ?? 'unknown error').slice(0, 160);
-          supplyFallback = `Live Solana getSupply failed across ${attempted}: ${reason}. The cached response may include frozen snapshot supply; check live.degraded and notice.`;
-          throw new Error(`getSupply failed across all ${supplyRpcUrls.length} RPC endpoints: ${reason}`);
+        let f;
+        if (fRes.status === 'fulfilled') {
+          f = fRes.value;
+        } else {
+          // Fallback to live CoinGecko Pro /coins/solana market_data supply when public RPCs rate-limit/block getSupply from edge IPs
+          try {
+            const coinMeta = await getJson(
+              `${CG_BASE}/coins/solana?localization=false&tickers=false&market_data=true&community_data=false&developer_data=false&sparkline=false`,
+              { headers: cgHeaders },
+            );
+            const circ = Number(coinMeta?.market_data?.circulating_supply);
+            const tot = Number(coinMeta?.market_data?.total_supply);
+            if (Number.isFinite(circ) && circ > 0 && Number.isFinite(tot) && tot >= circ) {
+              f = {
+                result: {
+                  value: {
+                    circulating: Math.round(circ * 1e9),
+                    total: Math.round(tot * 1e9),
+                    nonCirculating: Math.round((tot - circ) * 1e9),
+                  },
+                },
+                _source: 'coingecko-pro:/coins/solana',
+              };
+            } else {
+              throw new Error('CoinGecko /coins/solana missing circulating_supply/total_supply');
+            }
+          } catch (cgErr) {
+            const attempted = supplyRpcUrls.join(', ');
+            const reason = String(fRes.reason?.message ?? fRes.reason ?? 'unknown error').slice(0, 160);
+            supplyFallback = `Live Solana getSupply failed across ${attempted}: ${reason}. The cached response may include frozen snapshot supply; check live.degraded and notice.`;
+            throw new Error(`getSupply failed across all ${supplyRpcUrls.length} RPC endpoints (${reason}) and CoinGecko supply fallback (${String(cgErr?.message ?? cgErr).slice(0, 80)})`);
+          }
         }
-        const f = fRes.value;
         return [a, b, c, d, e, f, g, h];
       });
 
