@@ -12,6 +12,7 @@ import {
 } from '../src/lib/analytics.mjs';
 import { breakevenLadderSvg, concentrationSvg, solHistorySvg } from '../src/lib/charts.mjs';
 import { handleRequest } from '../src/app.mjs';
+import { liveAnalytics } from '../src/lib/sources.mjs';
 import worker from '../dist/worker.mjs';
 
 const req = (path, init = {}) => new Request(`https://soltreasury.example${path}`, init);
@@ -181,6 +182,118 @@ test('live mode without API key degrades gracefully to snapshot with explicit no
   const d = await r.json();
   assert.equal(d.headline.companyCount, 24);
   assert.ok(d.live.degraded || d.notice);
+});
+
+test('live supply RPC failover returns live values and never silently serves frozen supply', async () => {
+  const origFetch = globalThis.fetch;
+  const liveCirculating = 593866235;
+  const liveTotal = 638952662;
+  const calls = [];
+
+  const cgRespond = (url) => {
+    if (url.includes('/companies/public_treasury/solana')) return { companies: [{ total_holdings: 18820000 }] };
+    if (url.includes('/companies/public_treasury/bitcoin')) return { companies: [] };
+    if (url.includes('/companies/public_treasury/ethereum')) return { companies: [] };
+    if (url.includes('/simple/price')) return { solana: { usd: 59.58 } };
+    if (url.includes('/market_chart')) return { prices: [[1, 59.58]] };
+    if (url.includes('/transaction_history')) return { transactions: [] };
+    return {};
+  };
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.startsWith('https://pro-api.coingecko.com/')) {
+      return new Response(JSON.stringify(cgRespond(target)), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    const method = JSON.parse(init.body).method;
+    calls.push({ target, method });
+    let result;
+    if (method === 'getSupply' && (target === 'https://bad-rpc.example' || target === 'https://api.mainnet-beta.solana.com')) {
+      result = { error: { code: -32000, message: 'blocked' } };
+    } else if (method === 'getSupply') {
+      result = { result: { context: { slot: 479000000 }, value: {
+        circulating: liveCirculating * 1e9,
+        nonCirculating: (liveTotal - liveCirculating) * 1e9,
+        total: liveTotal * 1e9,
+      } } };
+    } else if (method === 'getInflationRate') {
+      result = { result: { epoch: 900, total: 0.0352 } };
+    } else if (method === 'getEpochInfo') {
+      result = { result: { absoluteSlot: 479000000, blockHeight: 300000000, epoch: 900, slotIndex: 1, slotsInEpoch: 432000 } };
+    } else {
+      result = { result: {} };
+    }
+    return new Response(JSON.stringify(result), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+
+  globalThis.fetch = mockFetch;
+  const cacheHits = [];
+  globalThis.caches = { default: { match: async () => undefined, put: async (key) => { cacheHits.push(String(key.url)); } } };
+  try {
+    const ok = await liveAnalytics(
+      { COINGECKO_API_KEY: 'CG-test-key-1234567890', SOLANA_RPC_URL: 'https://bad-rpc.example' },
+      {},
+    );
+    assert.equal(ok.live.ok, true);
+    assert.equal(ok.live.degraded, false);
+    assert.ok(ok.headline.circulatingSupply > SNAPSHOT.solana.circulating_supply + 1000);
+    assert.equal(Math.round(ok.headline.circulatingSupply), liveCirculating);
+    assert.equal(Math.round(ok.concentration.totalSupply), liveTotal);
+    assert.ok(calls.some((c) => c.method === 'getSupply' && c.target === 'https://bad-rpc.example'));
+    assert.ok(calls.some((c) => c.method === 'getSupply' && c.target === 'https://solana.api.pocket.network'));
+    assert.match(cacheHits[0] ?? '', /live-core-v3-supply-/);
+
+    calls.length = 0;
+    globalThis.fetch = async (url, init = {}) => {
+      const target = String(url);
+      if (target.startsWith('https://pro-api.coingecko.com/')) {
+        return new Response(JSON.stringify(cgRespond(target)), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      calls.push({ target, method: JSON.parse(init.body).method });
+      return new Response(JSON.stringify({ error: { code: -32000, message: 'RPC unavailable' } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    const degraded = await liveAnalytics(
+      { COINGECKO_API_KEY: 'CG-test-key-1234567890', SOLANA_RPC_URL: 'https://bad-rpc.example' },
+      {},
+    );
+    assert.equal(degraded.live.ok, false);
+    assert.equal(degraded.live.degraded, true);
+    assert.match(degraded.live.error ?? '', /getSupply/);
+    assert.match(degraded.notice ?? '', /getSupply/);
+    assert.ok(degraded.notice.includes('frozen CoinGecko snapshot'));
+    assert.equal(calls.filter((c) => c.method === 'getSupply').length, 4);
+  } finally {
+    globalThis.fetch = origFetch;
+    delete globalThis.caches;
+  }
+});
+
+test('live health endpoint reports the resolved live data state, not demo values', async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error('network unavailable in health test'); };
+  try {
+    const withKey = await handleRequest(req('/api/health?mode=live'), { COINGECKO_API_KEY: 'CG-test-key-1234567890' });
+    const body = await withKey.json();
+    assert.equal(body.mode, 'live');
+    assert.equal(body.status, 'degraded');
+    assert.equal(body.live.ok, false);
+    assert.equal(body.live.degraded, true);
+    assert.ok(body.notice);
+    assert.ok(body.notice.includes('frozen CoinGecko snapshot'));
+
+    const withoutKey = await handleRequest(req('/api/health?mode=live'), {});
+    const fallback = await withoutKey.json();
+    assert.equal(fallback.mode, 'live');
+    assert.equal(fallback.status, 'degraded');
+    assert.equal(fallback.live.degraded, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  const demo = await (await handleRequest(req('/api/health'), {})).json();
+  assert.equal(demo.mode, 'demo');
+  assert.equal(demo.status, 'ok');
+  assert.equal(demo.live.degraded, false);
 });
 
 test('worker bundle exports fetch handler and contains zero dynamic imports or node:fs', async () => {

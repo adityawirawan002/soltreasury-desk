@@ -79,13 +79,13 @@ SOLTREASURY queries **Solana Mainnet JSON-RPC (`https://api.mainnet-beta.solana.
 
 ## Quickstart (Run & Test Locally in <15s)
 
-Requires **Node.js 22+**. **Zero runtime npm dependencies** — no `npm install` needed.
+Requires **Node.js 20+**. **Zero runtime npm dependencies** — no `npm install` needed.
 
 ```bash
 git clone https://github.com/adityawirawan002/soltreasury-desk.git
 cd soltreasury-desk
 
-# 1. Build Worker bundle & run all 13 unit, SVG, HTTP, determinism & integrity tests
+# 1. Build Worker bundle & run all 15 unit, SVG, HTTP, failover, determinism & integrity tests
 npm test
 
 # 2. Start local server (zero API keys needed in deterministic demo mode)

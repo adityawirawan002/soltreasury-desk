@@ -8,7 +8,13 @@ import { buildAnalytics } from './analytics.mjs';
 
 const CG_BASE = 'https://pro-api.coingecko.com/api/v3';
 const DEFAULT_RPC = 'https://api.mainnet-beta.solana.com';
+const SUPPLY_RPC_FALLBACKS = [
+  'https://api.mainnet-beta.solana.com',
+  'https://solana.api.pocket.network',
+  'https://solana-rpc.publicnode.com',
+];
 const CACHE_TTL_SECONDS = 120;
+const CORE_CACHE_KEY = 'live-core-v3';
 const FETCH_TIMEOUT_MS = 9000;
 
 const ENTITIES = [
@@ -84,10 +90,7 @@ export async function liveAnalytics(env = {}, ctx = {}) {
   const cache = typeof caches !== 'undefined' && caches?.default ? caches.default : null;
   const cgHeaders = { 'x-cg-pro-api-key': apiKey };
 
-  const rpc = async (method, params) => {
-    const urls = rpcUrl.includes('publicnode')
-      ? [rpcUrl, 'https://api.mainnet-beta.solana.com']
-      : [rpcUrl, 'https://solana-rpc.publicnode.com'];
+  const rpc = async (method, params, urls = [rpcUrl, 'https://solana-rpc.publicnode.com']) => {
     let lastErr = null;
     for (const u of urls) {
       try {
@@ -108,9 +111,13 @@ export async function liveAnalytics(env = {}, ctx = {}) {
     throw lastErr || new Error('RPC unavailable');
   };
 
+  const supplyRpcUrls = [...new Set([rpcUrl, ...SUPPLY_RPC_FALLBACKS])];
+  const supplyCacheKey = CORE_CACHE_KEY + '-supply-' + supplyRpcUrls.join('|');
+  let supplyFallback = null;
+
   try {
     const [solanaTreasury, bitcoinTreasury, ethereumTreasury, prices, marketChart, supply, inflation, epoch] =
-      await cachedJson(cache, 'live-core-v2', async () => {
+      await cachedJson(cache, supplyCacheKey, async () => {
         // Wave 1: 5 CoinGecko Pro endpoints (within CF Workers 6-connection budget)
         const [a, b, c, d, e] = await Promise.all([
           getJson(`${CG_BASE}/companies/public_treasury/solana`, { headers: cgHeaders }),
@@ -121,13 +128,19 @@ export async function liveAnalytics(env = {}, ctx = {}) {
         ]);
         // Wave 2: Solana Mainnet RPC with resilient fallback per method
         const [fRes, gRes, hRes] = await Promise.allSettled([
-          rpc('getSupply', [{ excludeNonCirculatingAccountsList: true }]),
+          rpc('getSupply', [{ excludeNonCirculatingAccountsList: true }], supplyRpcUrls),
           rpc('getInflationRate', []),
           rpc('getEpochInfo', [{ commitment: 'confirmed' }]),
         ]);
         const h = hRes.status === 'fulfilled' ? hRes.value : { result: { absoluteSlot: SNAPSHOT.solana.slot, blockHeight: SNAPSHOT.solana.block_height, epoch: SNAPSHOT.solana.epoch, slotIndex: SNAPSHOT.solana.slot_index, slotsInEpoch: SNAPSHOT.solana.slots_in_epoch } };
         const g = gRes.status === 'fulfilled' ? gRes.value : { result: { epoch: SNAPSHOT.solana.epoch, total: SNAPSHOT.solana.inflation_rate } };
-        const f = fRes.status === 'fulfilled' ? fRes.value : { result: { context: { slot: h.result?.absoluteSlot ?? SNAPSHOT.solana.slot }, value: { circulating: Math.round(SNAPSHOT.solana.circulating_supply * 1e9), nonCirculating: Math.round(SNAPSHOT.solana.non_circulating_supply * 1e9), total: Math.round(SNAPSHOT.solana.total_supply * 1e9) } } };
+        if (fRes.status !== 'fulfilled') {
+          const attempted = supplyRpcUrls.join(', ');
+          const reason = String(fRes.reason?.message ?? fRes.reason ?? 'unknown error').slice(0, 160);
+          supplyFallback = `Live Solana getSupply failed across ${attempted}: ${reason}. The cached response may include frozen snapshot supply; check live.degraded and notice.`;
+          throw new Error(`getSupply failed across all ${supplyRpcUrls.length} RPC endpoints: ${reason}`);
+        }
+        const f = fRes.value;
         return [a, b, c, d, e, f, g, h];
       });
 
@@ -175,9 +188,10 @@ export async function liveAnalytics(env = {}, ctx = {}) {
     const analytics = buildAnalytics(snapshot);
     analytics.mode = 'live';
     analytics.live = { attempted: true, ok: true, degraded: false, error: null };
-    analytics.notice = failures.length
-      ? `Live CoinGecko + Solana RPC data loaded. ${failures.length} filing feed(s) unavailable: ${failures.join(', ')}.`
-      : null;
+    const notices = [];
+    if (supplyFallback) notices.push(supplyFallback);
+    if (failures.length) notices.push(`Live CoinGecko + Solana RPC data loaded. ${failures.length} filing feed(s) unavailable: ${failures.join(', ')}.`);
+    analytics.notice = notices.length ? notices.join(' ') : null;
     return analytics;
   } catch (err) {
     const analytics = demoAnalytics();
@@ -188,7 +202,7 @@ export async function liveAnalytics(env = {}, ctx = {}) {
       degraded: true,
       error: String(err?.message ?? err).slice(0, 160),
     };
-    analytics.notice = 'Live data is temporarily unavailable. Showing the frozen CoinGecko snapshot captured at ' + analytics.captured_at + '.';
+    analytics.notice = (supplyFallback || 'Live data is temporarily unavailable.') + ' Showing the frozen CoinGecko snapshot captured at ' + analytics.captured_at + '.';
     return analytics;
   }
 }

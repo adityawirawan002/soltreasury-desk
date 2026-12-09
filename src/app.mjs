@@ -65,9 +65,10 @@ export async function handleRequest(request, env = {}, ctx = {}) {
   }
 
   if (path === '/api/health') {
-    const analytics = demoAnalytics();
+    const analytics = await resolveAnalytics(modeFrom(url), env, ctx);
     return json({
-      status: 'ok',
+      status: analytics.live?.degraded ? 'degraded' : 'ok',
+      mode: analytics.mode,
       service: 'soltreasury-desk',
       version: '1.0.0',
       demo_snapshot: analytics.captured_at,
@@ -77,6 +78,8 @@ export async function handleRequest(request, env = {}, ctx = {}) {
       spot_sol: analytics.headline.spotPrice,
       slot: analytics.headline.slot,
       epoch: analytics.headline.epoch,
+      live: analytics.live,
+      notice: analytics.notice,
     });
   }
 
